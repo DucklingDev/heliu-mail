@@ -1,14 +1,36 @@
 import { config } from "../config.mjs";
 import { decryptJson, encryptJson, randomId } from "../crypto.mjs";
 import { repository } from "../db.mjs";
-import { decodeBase64Url, encodeBase64Url, headerMap, localMessageId, parseAddress, stripHtml, truncate } from "./utils.mjs";
+import {
+  decodeBase64Url,
+  decodeBase64UrlBuffer,
+  embedCidImages,
+  encodeBase64Url,
+  fetchWithTransientRetry,
+  headerMap,
+  localMessageId,
+  networkErrorCode,
+  parseAddress,
+  stripHtml,
+  truncate,
+} from "./utils.mjs";
+import { readSyncCursor, writeSyncCursor } from "./sync-cursor.mjs";
 
 const authBase = "https://accounts.google.com/o/oauth2/v2/auth";
 const tokenUrl = "https://oauth2.googleapis.com/token";
 const apiBase = "https://gmail.googleapis.com/gmail/v1/users/me";
 
 async function requestJson(url, options = {}) {
-  const response = await fetch(url, options);
+  let response;
+  try {
+    response = await fetchWithTransientRetry(url, options);
+  } catch (error) {
+    const hostname = new URL(url).hostname;
+    throw new Error(
+      `无法连接 Google API（${hostname}，${networkErrorCode(error)}）。请检查代理连接后重试`,
+      { cause: error },
+    );
+  }
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload.error?.message ?? payload.error_description ?? `Google request failed (${response.status})`);
   return payload;
@@ -42,7 +64,7 @@ async function ensureAccess(account) {
     grant_type: "refresh_token",
   });
   credentials = tokenFromPayload(payload, credentials);
-  repository.upsertAccount({ ...account, credentialCipher: encryptJson(credentials), lastSyncedAt: account.lastSyncedAt });
+  repository.upsertAccount(account.userId, { ...account, credentialCipher: encryptJson(credentials), lastSyncedAt: account.lastSyncedAt });
   return credentials;
 }
 
@@ -70,18 +92,70 @@ function findBody(payload) {
   return { html, text: text || stripHtml(html) };
 }
 
-function normalize(accountId, raw) {
+function collectAttachmentParts(payload, result = []) {
+  if (!payload) return result;
+  const headers = headerMap(payload.headers);
+  const disposition = headers["content-disposition"]?.split(";")[0]?.trim().toLowerCase() || "";
+  const isBinaryPart = Boolean(
+    payload.filename
+    || disposition === "attachment"
+    || (disposition === "inline" && !String(payload.mimeType || "").startsWith("text/")),
+  );
+  if (isBinaryPart) result.push({ part: payload, disposition, headers });
+  for (const child of payload.parts ?? []) collectAttachmentParts(child, result);
+  return result;
+}
+
+function extensionForMime(mimeType = "") {
+  const subtype = mimeType.split("/")[1]?.split(";")[0]?.replace("jpeg", "jpg");
+  return subtype && /^[a-z0-9.+-]+$/i.test(subtype) ? `.${subtype}` : "";
+}
+
+async function loadAttachments(account, raw) {
+  const parts = collectAttachmentParts(raw.payload);
+  return Promise.all(parts.map(async ({ part, disposition, headers }, index) => {
+    let content;
+    if (part.body?.data) {
+      content = decodeBase64UrlBuffer(part.body.data);
+    } else if (part.body?.attachmentId) {
+      const payload = await api(
+        account,
+        `/messages/${encodeURIComponent(raw.id)}/attachments/${encodeURIComponent(part.body.attachmentId)}`,
+      );
+      content = decodeBase64UrlBuffer(payload.data);
+    } else {
+      content = Buffer.alloc(0);
+    }
+    const contentId = String(headers["content-id"] ?? "").replace(/^<|>$/g, "");
+    return {
+      filename: part.filename || `attachment-${index + 1}${extensionForMime(part.mimeType)}`,
+      mimeType: part.mimeType || "application/octet-stream",
+      disposition: disposition || (contentId ? "inline" : "attachment"),
+      contentId: contentId || null,
+      content,
+    };
+  }));
+}
+
+function normalize(accountId, raw, attachments = []) {
   const headers = headerMap(raw.payload?.headers);
   const sender = parseAddress(headers.from);
   const body = findBody(raw.payload);
   return {
     id: localMessageId(accountId, raw.id), accountId, providerId: raw.id, threadId: raw.threadId,
     senderName: sender.name, senderEmail: sender.email, recipients: [headers.to].filter(Boolean),
-    subject: headers.subject || "(无主题)", preview: raw.snippet || truncate(body.text), bodyHtml: body.html || null,
-    bodyText: body.text, receivedAt: new Date(Number(raw.internalDate || Date.now())).toISOString(),
+    subject: headers.subject || "(无主题)", preview: raw.snippet || truncate(body.text),
+    bodyText: body.text, bodyHtml: body.html ? embedCidImages(body.html, attachments) : null,
+    receivedAt: new Date(Number(raw.internalDate || Date.now())).toISOString(),
     isRead: !raw.labelIds?.includes("UNREAD"), isStarred: raw.labelIds?.includes("STARRED"),
-    hasAttachments: Boolean((raw.payload?.parts ?? []).some((part) => part.filename)), labels: raw.labelIds ?? [],
+    hasAttachments: Boolean(attachments.length), attachments, labels: raw.labelIds ?? [],
   };
+}
+
+function listPath(pageToken) {
+  const params = new URLSearchParams({ maxResults: "500", labelIds: "INBOX" });
+  if (pageToken) params.set("pageToken", pageToken);
+  return `/messages?${params}`;
 }
 
 export const gmailProvider = {
@@ -106,23 +180,47 @@ export const gmailProvider = {
       status: "connected", color: "teal", unreadCount: 0, credentialCipher: encryptJson(credentials),
     };
   },
-  async sync(account) {
-    const list = await api(account, "/messages?maxResults=40&labelIds=INBOX");
-    const messages = [];
-    for (let index = 0; index < (list.messages ?? []).length; index += 8) {
-      const chunk = list.messages.slice(index, index + 8);
-      const records = await Promise.all(chunk.map((message) => api(account, `/messages/${message.id}?format=full`)));
-      messages.push(...records.map((record) => normalize(account.id, record)));
-    }
-    for (const message of messages) repository.upsertMessage(message);
-    const newest = messages[0]?.providerId ?? account.syncCursor;
-    repository.updateAccountSync(account.id, newest, "connected");
-    return { count: messages.length, cursor: newest };
+  async sync(account, onMessage = () => {}) {
+    const previous = readSyncCursor(account.syncCursor, "gmail");
+    let pageToken = "";
+    let newest = null;
+    let imported = 0;
+    let reachedPrevious = false;
+
+    do {
+      const list = await api(account, listPath(pageToken));
+      const references = list.messages ?? [];
+      if (!newest) newest = references[0]?.id ?? previous.newest;
+      const previousIndex = previous.historyComplete && previous.newest
+        ? references.findIndex((message) => message.id === previous.newest)
+        : -1;
+      const pending = previousIndex >= 0 ? references.slice(0, previousIndex) : references;
+      reachedPrevious = previousIndex >= 0;
+
+      for (let index = 0; index < pending.length; index += 8) {
+        const chunk = pending.slice(index, index + 8);
+        const records = await Promise.all(
+          chunk.map((message) => api(account, `/messages/${message.id}?format=full`)),
+        );
+        for (const record of records) {
+          const attachments = await loadAttachments(account, record);
+          await onMessage(normalize(account.id, record, attachments));
+          imported += 1;
+        }
+      }
+
+      pageToken = reachedPrevious ? "" : (list.nextPageToken ?? "");
+    } while (pageToken);
+
+    return { count: imported, cursor: writeSyncCursor("gmail", newest) };
   },
   async action(account, providerId, action, value) {
     const addLabelIds = [];
     const removeLabelIds = [];
-    if (action === "archive") removeLabelIds.push("INBOX");
+    if (action === "archive") {
+      addLabelIds.push("TRASH");
+      removeLabelIds.push("INBOX");
+    }
     if (action === "read") (value ? removeLabelIds : addLabelIds).push("UNREAD");
     if (action === "star") (value ? addLabelIds : removeLabelIds).push("STARRED");
     if (addLabelIds.length || removeLabelIds.length) {

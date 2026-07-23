@@ -1,11 +1,115 @@
 import crypto from "node:crypto";
 
+const transientNetworkCodes = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+  "ENETDOWN",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function networkCode(error) {
+  if (error?.name === "TimeoutError") return "ETIMEDOUT";
+  return error?.cause?.code ?? error?.code ?? "";
+}
+
+function requestDefinitelyNotSent(error) {
+  const code = networkCode(error);
+  const message = `${error?.message ?? ""} ${error?.cause?.message ?? ""}`.toLowerCase();
+  return ["EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(code)
+    || message.includes("before secure tls connection was established");
+}
+
+function canRetryNetworkError(error, method) {
+  const code = networkCode(error);
+  if (!transientNetworkCodes.has(code)) return false;
+  return ["GET", "HEAD", "OPTIONS"].includes(method) || requestDefinitelyNotSent(error);
+}
+
+function createRequestSignal(externalSignal, requestTimeoutMs) {
+  if (!externalSignal && requestTimeoutMs <= 0) {
+    return { signal: undefined, dispose() {} };
+  }
+
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(externalSignal.reason);
+  if (externalSignal?.aborted) {
+    forwardAbort();
+  } else {
+    externalSignal?.addEventListener("abort", forwardAbort, { once: true });
+  }
+
+  const timeout = requestTimeoutMs > 0
+    ? setTimeout(() => {
+        controller.abort(new DOMException(`Request timed out after ${requestTimeoutMs}ms`, "TimeoutError"));
+      }, requestTimeoutMs)
+    : null;
+
+  return {
+    signal: controller.signal,
+    dispose() {
+      if (timeout) clearTimeout(timeout);
+      externalSignal?.removeEventListener("abort", forwardAbort);
+    },
+  };
+}
+
+export async function fetchWithTransientRetry(url, options = {}, {
+  fetchImpl = fetch,
+  retries = 2,
+  baseDelayMs = 250,
+  requestTimeoutMs = 30_000,
+  delayImpl = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+} = {}) {
+  const method = String(options.method ?? "GET").toUpperCase();
+  let attempt = 0;
+  while (true) {
+    const request = createRequestSignal(options.signal, requestTimeoutMs);
+    let requestError;
+    try {
+      return await fetchImpl(url, { ...options, signal: request.signal });
+    } catch (error) {
+      requestError = error;
+    } finally {
+      request.dispose();
+    }
+    if (attempt >= retries || !canRetryNetworkError(requestError, method)) throw requestError;
+    await delayImpl(baseDelayMs * (2 ** attempt));
+    attempt += 1;
+  }
+}
+
+export function networkErrorCode(error) {
+  return networkCode(error) || "NETWORK_ERROR";
+}
+
 export function decodeBase64Url(value = "") {
-  return Buffer.from(value.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+  return decodeBase64UrlBuffer(value).toString("utf8");
+}
+
+export function decodeBase64UrlBuffer(value = "") {
+  return Buffer.from(value.replace(/-/g, "+").replace(/_/g, "/"), "base64");
 }
 
 export function encodeBase64Url(value) {
   return Buffer.from(value, "utf8").toString("base64url");
+}
+
+export function embedCidImages(html = "", attachments = []) {
+  let result = html;
+  for (const attachment of attachments) {
+    const contentId = String(attachment.contentId ?? "").replace(/^<|>$/g, "");
+    if (!contentId || !attachment.mimeType?.startsWith("image/") || !attachment.content) continue;
+    const escapedId = contentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const content = Buffer.from(attachment.content);
+    const dataUrl = `data:${attachment.mimeType};base64,${content.toString("base64")}`;
+    result = result.replace(new RegExp(`cid:${escapedId}`, "gi"), dataUrl);
+  }
+  return result;
 }
 
 export function headerMap(headers = []) {

@@ -1,12 +1,17 @@
 import tls from "node:tls";
 import { decryptJson, encryptJson, randomId } from "../crypto.mjs";
-import { localMessageId, parseAddress, parseRawHeaders, stripHtml, truncate } from "./utils.mjs";
+import { parseMimeMessage } from "./mime.mjs";
+import { readSyncCursor, writeSyncCursor } from "./sync-cursor.mjs";
+
+const IMAP_CONNECT_TIMEOUT_MS = 15_000;
+const IMAP_COMMAND_INACTIVITY_MS = 30_000;
+const IMAP_IDLE_STOP_TIMEOUT_MS = 10_000;
 
 function quote(value) {
   return `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
-class ImapConnection {
+export class ImapConnection {
   constructor(host = "imap.qq.com", port = 993) {
     this.host = host;
     this.port = port;
@@ -16,41 +21,186 @@ class ImapConnection {
     this.waiter = null;
   }
 
-  connect() {
+  connect(timeoutMs = IMAP_CONNECT_TIMEOUT_MS) {
     return new Promise((resolve, reject) => {
       this.socket = tls.connect({ host: this.host, port: this.port, servername: this.host, rejectUnauthorized: true });
-      const onError = (error) => reject(error);
+      let settled = false;
+      let timeoutTimer = null;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        this.waiter = null;
+        this.socket?.off("error", onError);
+        this.socket?.off("close", onClose);
+        if (error) {
+          this.socket?.destroy();
+          reject(error);
+        } else {
+          resolve();
+        }
+      };
+      const onError = (error) => finish(error);
+      const onClose = () => {
+        const error = new Error("QQ IMAP connection closed before the server greeting");
+        error.code = "ECONNRESET";
+        finish(error);
+      };
       this.socket.once("error", onError);
+      this.socket.once("close", onClose);
       this.socket.on("data", (chunk) => {
         this.buffer = Buffer.concat([this.buffer, chunk]);
         this.waiter?.();
       });
       const ready = () => {
         if (!this.buffer.toString("utf8").includes("\r\n")) return;
-        this.socket.off("error", onError);
         const greeting = this.buffer.toString("utf8");
-        if (!greeting.startsWith("* OK")) reject(new Error(`QQ IMAP rejected connection: ${greeting.slice(0, 120)}`));
-        else resolve();
+        if (!greeting.startsWith("* OK")) finish(new Error(`QQ IMAP rejected connection: ${greeting.slice(0, 120)}`));
+        else finish();
       };
       this.waiter = ready;
+      timeoutTimer = setTimeout(() => {
+        const error = new Error(`QQ IMAP connection timed out after ${Math.ceil(timeoutMs / 1000)} seconds`);
+        error.code = "ETIMEDOUT";
+        finish(error);
+      }, timeoutMs);
     });
   }
 
-  command(command) {
+  command(command, inactivityMs = IMAP_COMMAND_INACTIVITY_MS) {
     const tag = `A${String(++this.tag).padStart(4, "0")}`;
+    const operation = String(command).trim().split(/\s+/, 1)[0]?.toUpperCase() || "COMMAND";
     this.buffer = Buffer.alloc(0);
     return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeoutTimer = null;
+      const cleanup = () => {
+        clearTimeout(timeoutTimer);
+        this.waiter = null;
+        this.socket?.off("error", onError);
+        this.socket?.off("close", onClose);
+      };
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve(this.buffer);
+      };
+      const onError = (error) => {
+        finish(error);
+      };
+      const onClose = () => {
+        const error = new Error(`QQ IMAP ${operation} connection closed before completion`);
+        error.code = "ECONNRESET";
+        finish(error);
+      };
+      const armTimeout = () => {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = setTimeout(() => {
+          const error = new Error(
+            `QQ IMAP ${operation} timed out after ${Math.ceil(inactivityMs / 1000)} seconds of inactivity`,
+          );
+          error.code = "ETIMEDOUT";
+          finish(error);
+          this.socket?.destroy();
+        }, inactivityMs);
+      };
       const check = () => {
+        if (settled) return;
+        armTimeout();
         const text = this.buffer.toString("utf8");
         const match = text.match(new RegExp(`(?:^|\\r\\n)${tag} (OK|NO|BAD)[^\\r\\n]*\\r\\n`, "i"));
         if (!match) return;
-        this.waiter = null;
-        if (match[1].toUpperCase() === "OK") resolve(this.buffer);
-        else reject(new Error(`QQ IMAP command failed: ${match[0].trim()}`));
+        if (match[1].toUpperCase() === "OK") finish();
+        else finish(new Error(`QQ IMAP command failed: ${match[0].trim()}`));
       };
       this.waiter = check;
-      this.socket.once("error", reject);
-      this.socket.write(`${tag} ${command}\r\n`);
+      this.socket.once("error", onError);
+      this.socket.once("close", onClose);
+      try {
+        this.socket.write(`${tag} ${command}\r\n`);
+        check();
+      } catch (error) {
+        finish(error);
+      }
+    });
+  }
+
+  idle({ onChange, onReady, signal, refreshMs = 28 * 60_000 }) {
+    const tag = `A${String(++this.tag).padStart(4, "0")}`;
+    this.buffer = Buffer.alloc(0);
+    return new Promise((resolve, reject) => {
+      let ready = false;
+      let finishing = false;
+      let settled = false;
+      let seenExists = 0;
+      let stopTimer = null;
+
+      const cleanup = () => {
+        clearTimeout(refreshTimer);
+        clearTimeout(stopTimer);
+        signal?.removeEventListener("abort", onAbort);
+        this.socket?.off("error", onError);
+        this.socket?.off("close", onClose);
+        this.waiter = null;
+      };
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve();
+      };
+      const stopIdle = () => {
+        if (finishing || settled) return;
+        finishing = true;
+        if (ready && this.socket && !this.socket.destroyed) {
+          this.socket.write("DONE\r\n");
+          stopTimer = setTimeout(() => {
+            const error = new Error("QQ IMAP IDLE stop timed out");
+            error.code = "ETIMEDOUT";
+            this.socket?.destroy();
+            finish(error);
+          }, IMAP_IDLE_STOP_TIMEOUT_MS);
+        }
+        else {
+          const error = new Error("QQ IMAP IDLE stopped");
+          error.name = "AbortError";
+          this.socket?.destroy(error);
+          finish(error);
+        }
+      };
+      const onAbort = () => stopIdle();
+      const onError = (error) => finish(error);
+      const onClose = () => {
+        const error = new Error("QQ IMAP IDLE connection closed");
+        error.code = "ECONNRESET";
+        finish(error);
+      };
+      const check = () => {
+        const text = this.buffer.toString("utf8");
+        if (!ready && /(?:^|\r\n)\+ [^\r\n]*\r\n/.test(text)) {
+          ready = true;
+          onReady?.();
+        }
+        const existsMatches = text.match(/\* \d+ EXISTS\r\n/gi) ?? [];
+        while (seenExists < existsMatches.length) {
+          seenExists += 1;
+          if (ready) Promise.resolve(onChange?.()).catch(() => null);
+        }
+        const result = text.match(new RegExp(`(?:^|\\r\\n)${tag} (OK|NO|BAD)[^\\r\\n]*\\r\\n`, "i"));
+        if (!result) return;
+        if (result[1].toUpperCase() === "OK") finish();
+        else finish(new Error(`QQ IMAP IDLE failed: ${result[0].trim()}`));
+      };
+      const refreshTimer = setTimeout(stopIdle, refreshMs);
+      this.waiter = check;
+      this.socket.once("error", onError);
+      this.socket.once("close", onClose);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) return onAbort();
+      this.socket.write(`${tag} IDLE\r\n`);
       check();
     });
   }
@@ -80,20 +230,20 @@ function parseSearch(buffer) {
   return (match?.[1] ?? "").trim().split(/\s+/).filter(Boolean);
 }
 
-function normalize(accountId, uid, headerText, bodyText, responseText) {
-  const headers = parseRawHeaders(headerText);
-  const sender = parseAddress(headers.from ?? "");
-  const date = headers.date ? new Date(headers.date) : new Date();
-  const flags = responseText.match(/FLAGS \(([^)]*)\)/i)?.[1] ?? "";
-  const text = stripHtml(bodyText);
-  return {
-    id: localMessageId(accountId, uid), accountId, providerId: uid, threadId: headers["message-id"] ?? uid,
-    senderName: sender.name, senderEmail: sender.email, recipients: [headers.to].filter(Boolean),
-    subject: headers.subject || "(无主题)", preview: truncate(text), bodyText: text,
-    receivedAt: Number.isNaN(date.valueOf()) ? new Date().toISOString() : date.toISOString(),
-    isRead: flags.includes("\\Seen"), isStarred: flags.includes("\\Flagged"),
-    hasAttachments: /content-disposition:\s*attachment/i.test(bodyText), labels: ["QQ 邮箱"],
-  };
+export function findTrashMailbox(buffer) {
+  const candidates = buffer.toString("utf8").split("\r\n").flatMap((line) => {
+    const match = line.match(/^\* LIST \(([^)]*)\) (?:"(?:[^"\\]|\\.)*"|NIL) (.+)$/i);
+    if (!match) return [];
+    const flags = match[1];
+    const rawName = match[2].trim();
+    const name = rawName.startsWith('"') && rawName.endsWith('"')
+      ? rawName.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\")
+      : rawName;
+    return [{ flags, name }];
+  });
+  return candidates.find((item) => /\\Trash\b/i.test(item.flags))?.name
+    ?? candidates.find((item) => /^(Deleted Messages|Trash|Deleted Items)$/i.test(item.name))?.name
+    ?? null;
 }
 
 async function withImap(credentials, work) {
@@ -178,26 +328,68 @@ export const qqProvider = {
       return true;
     });
   },
-  async sync(account) {
+  async sync(account, onMessage = () => {}) {
     const credentials = decryptJson(account.credentialCipher);
-    const messages = await withImap(credentials, async (connection) => {
+    const previous = readSyncCursor(account.syncCursor, "qq");
+    let imported = 0;
+    let newest = previous.newest;
+    await withImap(credentials, async (connection) => {
       await connection.command("SELECT INBOX");
       const search = await connection.command("UID SEARCH ALL");
-      const uids = parseSearch(search).slice(-30).reverse();
-      const items = [];
-      for (const uid of uids) {
-        const response = await connection.command(`UID FETCH ${uid} (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.16384>)`);
-        const literals = literalParts(response);
-        items.push(normalize(account.id, uid, literals[0]?.toString("utf8") ?? "", literals[1]?.toString("utf8") ?? "", response.toString("utf8")));
+      const allUids = parseSearch(search);
+      newest = allUids.at(-1) ?? newest;
+      const previousIndex = previous.historyComplete && previous.newest
+        ? allUids.indexOf(String(previous.newest))
+        : -1;
+      const pending = previousIndex >= 0 ? allUids.slice(previousIndex + 1) : allUids;
+      for (const uid of pending.reverse()) {
+        const response = await connection.command(`UID FETCH ${uid} (UID FLAGS BODY.PEEK[])`);
+        const rawMessage = literalParts(response)[0];
+        if (!rawMessage) continue;
+        await onMessage(await parseMimeMessage(account.id, uid, rawMessage, response.toString("utf8")));
+        imported += 1;
       }
-      return items;
     });
-    return { messages, cursor: messages[0]?.providerId ?? account.syncCursor };
+    return { count: imported, cursor: writeSyncCursor("qq", newest) };
+  },
+  async watch(account, onChange, { signal, onReady, refreshMs } = {}) {
+    const credentials = decryptJson(account.credentialCipher);
+    return withImap(credentials, async (connection) => {
+      const capabilities = await connection.command("CAPABILITY");
+      if (!/\bIDLE\b/i.test(capabilities.toString("utf8"))) {
+        throw new Error("QQ IMAP server does not advertise IDLE");
+      }
+      await connection.command("SELECT INBOX");
+      await connection.idle({ onChange, onReady, signal, refreshMs });
+    });
   },
   async action(account, providerId, action, value) {
     const credentials = decryptJson(account.credentialCipher);
     return withImap(credentials, async (connection) => {
       await connection.command("SELECT INBOX");
+      if (action === "archive") {
+        const capabilities = (await connection.command("CAPABILITY")).toString("utf8");
+        const trashMailbox = findTrashMailbox(await connection.command('LIST "" "*"'));
+        if (trashMailbox && /\bMOVE\b/i.test(capabilities)) {
+          try {
+            await connection.command(`UID MOVE ${providerId} ${quote(trashMailbox)}`);
+            return;
+          } catch {
+            // Some QQ accounts advertise MOVE but reject it for system folders.
+          }
+        }
+        if (trashMailbox) {
+          try {
+            await connection.command(`UID COPY ${providerId} ${quote(trashMailbox)}`);
+          } catch {
+            // If the trash folder is unavailable, fall through to IMAP deletion.
+          }
+        }
+        await connection.command(`UID STORE ${providerId} +FLAGS.SILENT (\\Deleted)`);
+        if (/\bUIDPLUS\b/i.test(capabilities)) await connection.command(`UID EXPUNGE ${providerId}`);
+        else await connection.command("EXPUNGE");
+        return;
+      }
       if (action === "read") await connection.command(`UID STORE ${providerId} ${value ? "+" : "-"}FLAGS.SILENT (\\Seen)`);
       if (action === "star") await connection.command(`UID STORE ${providerId} ${value ? "+" : "-"}FLAGS.SILENT (\\Flagged)`);
     });

@@ -5,6 +5,7 @@ export type MailAccount = {
   provider: Provider;
   email: string;
   displayName: string;
+  remark: string;
   status: "connected" | "syncing" | "error";
   color: string;
   unreadCount: number;
@@ -44,6 +45,7 @@ export type BootstrapData = {
   user: { id: string; name: string; email: string };
   teamMembers: TeamMember[];
   providerAvailability: Record<Provider, boolean>;
+  features: { assignment: boolean };
   accounts: MailAccount[];
   messages: MailMessage[];
   selected: MailMessage | null;
@@ -59,15 +61,16 @@ export const fallbackBootstrap: BootstrapData = {
   mode: "demo",
   user: { id: "user_lin", name: "林禾", email: "linhe@heliu.team" },
   providerAvailability: { gmail: false, microsoft: false, qq: true },
+  features: { assignment: false },
   teamMembers: [
     { id: "user_lin", name: "林禾", initials: "林" },
     { id: "user_zhou", name: "周恺", initials: "周" },
     { id: "user_su", name: "苏妍", initials: "苏" },
   ],
   accounts: [
-    { id: "acct_gmail", provider: "gmail", email: "linhe@heliu.team", displayName: "工作 Gmail", status: "connected", color: "teal", unreadCount: 7 },
-    { id: "acct_microsoft", provider: "microsoft", email: "linhe@contoso.cn", displayName: "Microsoft 365", status: "connected", color: "blue", unreadCount: 3 },
-    { id: "acct_qq", provider: "qq", email: "linhe@qq.com", displayName: "私人 QQ 邮箱", status: "connected", color: "red", unreadCount: 2 },
+    { id: "acct_gmail", provider: "gmail", email: "linhe@heliu.team", displayName: "工作 Gmail", remark: "主工作", status: "connected", color: "teal", unreadCount: 7 },
+    { id: "acct_microsoft", provider: "microsoft", email: "linhe@contoso.cn", displayName: "Microsoft 365", remark: "公司账号", status: "connected", color: "blue", unreadCount: 3 },
+    { id: "acct_qq", provider: "qq", email: "linhe@qq.com", displayName: "私人 QQ 邮箱", remark: "私人邮箱", status: "connected", color: "red", unreadCount: 2 },
   ],
   messages: [
     { id: "msg_q3", accountId: "acct_gmail", providerId: "demo-q3", threadId: "thread-q3", senderName: "苏妍", senderEmail: "suyan@heliu.team", recipients: ["产品组"], subject: "Q3 产品路线评审", preview: "请确认周五评审前需要冻结的范围和关键依赖。", bodyText: bodyQ3, receivedAt: "2026-07-23T09:42:00+08:00", isRead: false, isStarred: true, hasAttachments: true, labels: ["产品规划"], ownerId: "user_lin" },

@@ -1,7 +1,8 @@
 import { config } from "../config.mjs";
 import { decryptJson, encryptJson, randomId } from "../crypto.mjs";
 import { repository } from "../db.mjs";
-import { localMessageId, parseAddress, stripHtml, truncate } from "./utils.mjs";
+import { embedCidImages, localMessageId, parseAddress, stripHtml, truncate } from "./utils.mjs";
+import { readSyncCursor, writeSyncCursor } from "./sync-cursor.mjs";
 
 const graphBase = "https://graph.microsoft.com/v1.0";
 const scopes = "openid profile email offline_access User.Read Mail.ReadWrite Mail.Send";
@@ -36,19 +37,40 @@ async function ensureAccess(account) {
     refresh_token: credentials.refreshToken, grant_type: "refresh_token", scope: scopes,
   });
   credentials = tokenFromPayload(payload, credentials);
-  repository.upsertAccount({ ...account, credentialCipher: encryptJson(credentials), lastSyncedAt: account.lastSyncedAt });
+  repository.upsertAccount(account.userId, { ...account, credentialCipher: encryptJson(credentials), lastSyncedAt: account.lastSyncedAt });
   return credentials;
 }
 
 async function api(account, path, options = {}) {
   const credentials = await ensureAccess(account);
-  return requestJson(`${graphBase}${path}`, {
+  const url = /^https:\/\//i.test(path) ? path : `${graphBase}${path}`;
+  return requestJson(url, {
     ...options,
     headers: { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json", ...options.headers },
   });
 }
 
-function normalize(accountId, raw) {
+async function loadAttachments(account, messageId) {
+  const attachments = [];
+  let nextPage = `/me/messages/${encodeURIComponent(messageId)}/attachments?$top=100`;
+  while (nextPage) {
+    const result = await api(account, nextPage);
+    for (const [index, attachment] of (result.value ?? []).entries()) {
+      if (!attachment.contentBytes) continue;
+      attachments.push({
+        filename: attachment.name || `attachment-${attachments.length + index + 1}`,
+        mimeType: attachment.contentType || "application/octet-stream",
+        disposition: attachment.isInline ? "inline" : "attachment",
+        contentId: attachment.contentId || null,
+        content: Buffer.from(attachment.contentBytes, "base64"),
+      });
+    }
+    nextPage = result["@odata.nextLink"] ?? "";
+  }
+  return attachments;
+}
+
+function normalize(accountId, raw, attachments = []) {
   const sender = parseAddress(raw.from?.emailAddress ? `${raw.from.emailAddress.name} <${raw.from.emailAddress.address}>` : "");
   const html = raw.body?.contentType?.toLowerCase() === "html" ? raw.body.content : "";
   const text = html ? stripHtml(html) : (raw.body?.content ?? raw.bodyPreview ?? "");
@@ -56,9 +78,10 @@ function normalize(accountId, raw) {
     id: localMessageId(accountId, raw.id), accountId, providerId: raw.id, threadId: raw.conversationId,
     senderName: sender.name, senderEmail: sender.email,
     recipients: (raw.toRecipients ?? []).map((recipient) => recipient.emailAddress?.address).filter(Boolean),
-    subject: raw.subject || "(无主题)", preview: raw.bodyPreview || truncate(text), bodyHtml: html || null, bodyText: text,
+    subject: raw.subject || "(无主题)", preview: raw.bodyPreview || truncate(text), bodyText: text,
+    bodyHtml: html ? embedCidImages(html, attachments) : null,
     receivedAt: raw.receivedDateTime, isRead: Boolean(raw.isRead), isStarred: raw.flag?.flagStatus === "flagged",
-    hasAttachments: Boolean(raw.hasAttachments), labels: raw.categories ?? [],
+    hasAttachments: Boolean(attachments.length), attachments, labels: raw.categories ?? [],
   };
 }
 
@@ -84,18 +107,36 @@ export const microsoftProvider = {
       unreadCount: 0, credentialCipher: encryptJson(credentials),
     };
   },
-  async sync(account) {
+  async sync(account, onMessage = () => {}) {
     const fields = "id,conversationId,subject,from,toRecipients,receivedDateTime,bodyPreview,body,isRead,flag,hasAttachments,categories";
-    const result = await api(account, `/me/mailFolders/inbox/messages?$top=40&$orderby=receivedDateTime desc&$select=${fields}`);
-    const messages = (result.value ?? []).map((record) => normalize(account.id, record));
-    for (const message of messages) repository.upsertMessage(message);
-    const cursor = result["@odata.nextLink"] ?? messages[0]?.providerId ?? account.syncCursor;
-    repository.updateAccountSync(account.id, cursor, "connected");
-    return { count: messages.length, cursor };
+    const previous = readSyncCursor(account.syncCursor, "microsoft");
+    let nextPage = `/me/mailFolders/inbox/messages?$top=100&$orderby=receivedDateTime desc&$select=${fields}`;
+    let newest = null;
+    let imported = 0;
+
+    while (nextPage) {
+      const result = await api(account, nextPage);
+      const records = result.value ?? [];
+      if (!newest) newest = records[0]?.id ?? previous.newest;
+      const previousIndex = previous.historyComplete && previous.newest
+        ? records.findIndex((record) => record.id === previous.newest)
+        : -1;
+      const pending = previousIndex >= 0 ? records.slice(0, previousIndex) : records;
+      for (const record of pending) {
+        const needsAttachments = Boolean(record.hasAttachments)
+          || /\bcid:/i.test(record.body?.content ?? "");
+        const attachments = needsAttachments ? await loadAttachments(account, record.id) : [];
+        await onMessage(normalize(account.id, record, attachments));
+        imported += 1;
+      }
+      nextPage = previousIndex >= 0 ? "" : (result["@odata.nextLink"] ?? "");
+    }
+
+    return { count: imported, cursor: writeSyncCursor("microsoft", newest) };
   },
   async action(account, providerId, action, value) {
     if (action === "archive") {
-      await api(account, `/me/messages/${encodeURIComponent(providerId)}/move`, { method: "POST", body: JSON.stringify({ destinationId: "archive" }) });
+      await api(account, `/me/messages/${encodeURIComponent(providerId)}/move`, { method: "POST", body: JSON.stringify({ destinationId: "deleteditems" }) });
       return;
     }
     const body = action === "read" ? { isRead: Boolean(value) } : action === "star" ? { flag: { flagStatus: value ? "flagged" : "notFlagged" } } : null;

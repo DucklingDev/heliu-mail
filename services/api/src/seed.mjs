@@ -1,7 +1,7 @@
 export const demoAccounts = [
-  { id: "acct_gmail", provider: "gmail", email: "linhe@heliu.team", displayName: "工作 Gmail", status: "connected", color: "teal", unreadCount: 7 },
-  { id: "acct_microsoft", provider: "microsoft", email: "linhe@contoso.cn", displayName: "Microsoft 365", status: "connected", color: "blue", unreadCount: 3 },
-  { id: "acct_qq", provider: "qq", email: "linhe@qq.com", displayName: "私人 QQ 邮箱", status: "connected", color: "red", unreadCount: 2 },
+  { id: "acct_gmail", provider: "gmail", email: "linhe@heliu.team", displayName: "工作 Gmail", remark: "主工作", status: "connected", color: "teal", unreadCount: 7 },
+  { id: "acct_microsoft", provider: "microsoft", email: "linhe@contoso.cn", displayName: "Microsoft 365", remark: "公司账号", status: "connected", color: "blue", unreadCount: 3 },
+  { id: "acct_qq", provider: "qq", email: "linhe@qq.com", displayName: "私人 QQ 邮箱", remark: "私人邮箱", status: "connected", color: "red", unreadCount: 2 },
 ];
 
 export const demoMessages = [

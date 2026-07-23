@@ -12,7 +12,7 @@ services/api/              独立 Node.js API
 scripts/dev-all.mjs        同时启动前后端
 ```
 
-前端只通过 HTTP API 访问邮件数据，不保存邮箱密码或 OAuth 令牌。后端使用 AES-256-GCM 加密邮箱凭据，SQLite 保存账户、邮件元数据、负责人、备注和同步游标。
+前端只通过 HTTP API 访问邮件数据，不保存邮箱密码或 OAuth 令牌。后端使用 AES-256-GCM 加密邮箱凭据与 OAuth 应用密钥，SQLite 保存账户、邮件元数据、负责人、备注、OAuth 配置和同步游标。
 
 ## 本地运行
 
@@ -33,18 +33,15 @@ pnpm dev:all
 
 ## 配置真实邮箱
 
-复制环境变量模板：
+启动前后端后，点击页面右上角的“设置”，在“邮箱接入”中配置 Google 和 Microsoft OAuth。网页会显示需要登记到平台的授权回调地址；Client Secret 保存后不会再次显示或传回浏览器。
 
-```bash
-Copy-Item .env.example .env.local
-Copy-Item services/api/.env.example services/api/.env
-```
+环境变量 `GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET`、`MICROSOFT_CLIENT_ID` 和 `MICROSOFT_CLIENT_SECRET` 仍然兼容，但个人本地使用不需要手动编辑这些值。网页保存的配置会加密写入 SQLite，并优先于环境变量立即生效。
 
 ### Gmail
 
 1. 在 Google Cloud Console 创建 Web OAuth 客户端并启用 Gmail API。
 2. 将回调地址设置为 `http://127.0.0.1:8787/api/v1/oauth/google/callback`。
-3. 填写 `GOOGLE_CLIENT_ID` 和 `GOOGLE_CLIENT_SECRET`。
+3. 在合流“设置 → 邮箱接入”中填写 Client ID 和 Client Secret，保存后回到“连接邮箱”继续 Google 授权。
 
 后端使用 Gmail OAuth 服务端流程，首次同步读取收件箱，后续可基于 Gmail history 游标继续扩展增量同步。
 
@@ -53,7 +50,7 @@ Copy-Item services/api/.env.example services/api/.env
 1. 在 Microsoft Entra 中注册 Web 应用。
 2. 添加 `Mail.ReadWrite`、`Mail.Send`、`User.Read` 和 `offline_access` 委托权限。
 3. 将回调地址设置为 `http://127.0.0.1:8787/api/v1/oauth/microsoft/callback`。
-4. 填写 `MICROSOFT_CLIENT_ID` 和 `MICROSOFT_CLIENT_SECRET`。
+4. 在合流“设置 → 邮箱接入”中填写 Client ID 和 Client Secret。个人与组织账号可以保留默认 Tenant `common`。
 
 ### QQ 邮箱
 
